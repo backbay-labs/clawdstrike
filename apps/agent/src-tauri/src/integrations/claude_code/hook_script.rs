@@ -7,6 +7,11 @@ pub(super) const HOOK_SCRIPT: &str = r#"#!/bin/bash
 
 set -euo pipefail
 
+# Exit codes follow the Claude Code PreToolUse contract:
+#   0 = allow, 2 = block (stderr is shown to the model).
+# Any other non-zero code is a non-blocking hook error and the tool still runs,
+# so every deny and every fail-closed path must exit 2.
+
 # Configuration
 CLAWDSTRIKE_ENDPOINT="${CLAWDSTRIKE_ENDPOINT:-http://127.0.0.1:9878}"
 CLAWDSTRIKE_TOKEN_FILE="${CLAWDSTRIKE_TOKEN_FILE:-$HOME/.config/clawdstrike/agent-local-token}"
@@ -14,7 +19,7 @@ CLAWDSTRIKE_TOKEN_FILE="${CLAWDSTRIKE_TOKEN_FILE:-$HOME/.config/clawdstrike/agen
 fail() {
   local reason="$1"
   echo "🚫 Clawdstrike hook error: ${reason}" >&2
-  exit 1
+  exit 2
 }
 
 # Read hook input from stdin
@@ -147,7 +152,9 @@ if ! RESPONSE=$(curl -sS --max-time 8 -X POST "$CHECK_URL" \
   fail "policy-check request failed"
 fi
 
-if ! ALLOWED=$(echo "$RESPONSE" | jq -er '.allowed' 2>/dev/null); then
+# Note: `jq -e` exits non-zero when the result is `false`, so a plain `jq -er '.allowed'`
+# would misreport every policy deny as a malformed response. Stringify the boolean first.
+if ! ALLOWED=$(echo "$RESPONSE" | jq -er '.allowed | if type == "boolean" then tostring else error("allowed is not a boolean") end' 2>/dev/null); then
   fail "policy-check returned malformed response"
 fi
 
@@ -391,7 +398,7 @@ if [ "$ALLOWED" = "false" ]; then
 
   echo "🚫 BLOCKED by Clawdstrike (${GUARD}): ${MESSAGE}" >&2
   echo "   Target: ${TARGET}" >&2
-  exit 1
+  exit 2
 fi
 
 exit 0

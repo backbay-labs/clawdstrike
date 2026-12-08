@@ -84,3 +84,18 @@ fn test_integration_paths() {
     assert!(integration.claude_dir.to_string_lossy().contains(".claude"));
     assert!(integration.hooks_dir.to_string_lossy().contains("hooks"));
 }
+
+#[test]
+fn test_hook_script_blocks_with_exit_code_2() {
+    // Claude Code only blocks a PreToolUse call on exit code 2; any other
+    // non-zero exit is a non-blocking error and the tool still runs.
+    assert!(!HOOK_SCRIPT.contains("exit 1"));
+    assert!(HOOK_SCRIPT.contains("exit 2"));
+}
+
+#[test]
+fn test_hook_script_parses_false_allowed_without_jq_exit_status() {
+    // `jq -e '.allowed'` exits non-zero on `false`, which would misreport denies.
+    assert!(!HOOK_SCRIPT.contains("jq -er '.allowed' "));
+    assert!(HOOK_SCRIPT.contains("if type == \"boolean\" then tostring"));
+}
