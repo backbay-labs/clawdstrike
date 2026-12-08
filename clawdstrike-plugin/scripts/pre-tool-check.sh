@@ -5,6 +5,11 @@
 
 set -euo pipefail
 
+# Exit codes follow the Claude Code PreToolUse contract:
+#   0 = allow, 2 = block (stderr is shown to the model).
+# Any other non-zero code is a non-blocking hook error and the tool still runs,
+# so every deny and every fail-closed path must exit 2.
+
 # Configuration
 CLAWDSTRIKE_ENDPOINT="${CLAWDSTRIKE_ENDPOINT:-http://127.0.0.1:9876}"
 if [ -z "${CLAWDSTRIKE_TOKEN_FILE:-}" ]; then
@@ -31,7 +36,7 @@ fail() {
       exit 0
       ;;
   esac
-  exit 1
+  exit 2
 }
 
 # Read hook input from stdin
@@ -118,7 +123,7 @@ if [ -z "${TARGET:-}" ]; then
           '{timestamp:$timestamp,session_id:$session_id,tool_name:$tool_name,action_type:$action_type,target:$target,outcome:$outcome,guard:$guard,message:$message}' \
           >> "$_RECEIPT_FILE" 2>/dev/null || true
       fi
-      exit 1
+      exit 2
       ;;
     Glob|Grep|WebSearch)
       # These tools can legitimately operate without an explicit target
@@ -187,7 +192,9 @@ if ! RESPONSE=$(curl -sS --max-time 8 -X POST "$CHECK_URL" \
     "Start hushd: clawdstrike serve, or start the ClawdStrike Agent app"
 fi
 
-if ! ALLOWED=$(echo "$RESPONSE" | jq -er '.allowed' 2>/dev/null); then
+# Note: `jq -e` exits non-zero when the result is `false`, so a plain `jq -er '.allowed'`
+# would misreport every policy deny as a malformed response. Stringify the boolean first.
+if ! ALLOWED=$(echo "$RESPONSE" | jq -er '.allowed | if type == "boolean" then tostring else error("allowed is not a boolean") end' 2>/dev/null); then
   fail "policy-check returned malformed response" \
     "Check hushd health: curl -s ${CLAWDSTRIKE_ENDPOINT}/health"
 fi
@@ -225,7 +232,7 @@ if [ "$ALLOWED" = "false" ]; then
 
   echo "BLOCKED by Clawdstrike (${GUARD}): ${MESSAGE}" >&2
   echo "   Target: ${TARGET}" >&2
-  exit 1
+  exit 2
 fi
 
 exit 0

@@ -57,7 +57,7 @@ describe("pre-tool-check.sh", () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it("exits 1 when token file is missing and fail-open is off", async () => {
+  it("exits 2 when token file is missing and fail-open is off", async () => {
     const payload = JSON.stringify({
       tool_name: "Bash",
       tool_input: { command: "echo hello" },
@@ -69,7 +69,7 @@ describe("pre-tool-check.sh", () => {
       CLAWDSTRIKE_HOOK_FAIL_OPEN: "0",
     });
 
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain("token");
   });
 
@@ -89,7 +89,7 @@ describe("pre-tool-check.sh", () => {
     expect(result.stderr).toContain("CLAWDSTRIKE_HOOK_FAIL_OPEN is set");
   });
 
-  it("exits 1 when payload is missing tool_name and fail-open is off", async () => {
+  it("exits 2 when payload is missing tool_name and fail-open is off", async () => {
     const payload = JSON.stringify({ tool_input: {} });
 
     const result = await runHook(PRE_TOOL, payload, {
@@ -97,11 +97,11 @@ describe("pre-tool-check.sh", () => {
       CLAWDSTRIKE_ENDPOINT: "http://127.0.0.1:1",
     });
 
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain("tool_name");
   });
 
-  it("exits 1 for Read tool with no target (fail-closed)", async () => {
+  it("exits 2 for Read tool with no target (fail-closed)", async () => {
     const payload = JSON.stringify({
       tool_name: "Read",
       tool_input: {},
@@ -112,7 +112,7 @@ describe("pre-tool-check.sh", () => {
       CLAWDSTRIKE_ENDPOINT: "http://127.0.0.1:1",
     });
 
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain("BLOCKED");
     expect(result.stderr).toContain("target");
   });
@@ -133,7 +133,7 @@ describe("pre-tool-check.sh", () => {
       CLAWDSTRIKE_ENDPOINT: "http://127.0.0.1:1",
     });
 
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
 
     const receiptFile = join(receiptDir, `session-${sessionId}.jsonl`);
     const content = await readFile(receiptFile, "utf-8");
@@ -155,6 +155,111 @@ describe("pre-tool-check.sh", () => {
     });
 
     expect(result.exitCode).toBe(0);
+  });
+
+  // Claude Code only blocks a PreToolUse call on exit code 2; any other
+  // non-zero code is a non-blocking error and the tool still runs.
+  async function withPolicyServer(
+    response: Record<string, unknown>,
+    fn: (endpoint: string, tokenFile: string) => Promise<void>,
+  ): Promise<void> {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => Response.json(response),
+    });
+    const tokenFile = join(tempDir, "agent-local-token");
+    await writeFile(tokenFile, "test-token");
+    try {
+      await fn(`http://127.0.0.1:${server.port}`, tokenFile);
+    } finally {
+      server.stop(true);
+    }
+  }
+
+  it("exits 2 when the policy denies the action", async () => {
+    await withPolicyServer(
+      { allowed: false, guard: "forbidden_path", message: "Access to forbidden path" },
+      async (endpoint, tokenFile) => {
+        const payload = JSON.stringify({
+          tool_name: "Read",
+          tool_input: { file_path: "/home/user/.ssh/id_rsa" },
+        });
+        const result = await runHook(PRE_TOOL, payload, {
+          CLAWDSTRIKE_ENDPOINT: endpoint,
+          CLAWDSTRIKE_TOKEN_FILE: tokenFile,
+        });
+        expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("BLOCKED by Clawdstrike (forbidden_path)");
+      },
+    );
+  });
+
+  it("still exits 2 on a policy deny when fail-open is on", async () => {
+    // Fail-open is for infrastructure errors only; it must not turn a real
+    // policy deny into an allow.
+    await withPolicyServer(
+      { allowed: false, guard: "forbidden_path", message: "Access to forbidden path" },
+      async (endpoint, tokenFile) => {
+        const payload = JSON.stringify({
+          tool_name: "Read",
+          tool_input: { file_path: "/home/user/.env" },
+        });
+        const result = await runHook(PRE_TOOL, payload, {
+          CLAWDSTRIKE_ENDPOINT: endpoint,
+          CLAWDSTRIKE_TOKEN_FILE: tokenFile,
+          CLAWDSTRIKE_HOOK_FAIL_OPEN: "1",
+        });
+        expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("BLOCKED by Clawdstrike");
+      },
+    );
+  });
+
+  it("exits 0 when the policy allows the action", async () => {
+    await withPolicyServer({ allowed: true }, async (endpoint, tokenFile) => {
+      const payload = JSON.stringify({
+        tool_name: "Read",
+        tool_input: { file_path: "/home/user/project/README.md" },
+      });
+      const result = await runHook(PRE_TOOL, payload, {
+        CLAWDSTRIKE_ENDPOINT: endpoint,
+        CLAWDSTRIKE_TOKEN_FILE: tokenFile,
+      });
+      expect(result.exitCode).toBe(0);
+    });
+  });
+
+  it("exits 2 when the policy daemon reports an infrastructure error", async () => {
+    await withPolicyServer(
+      { allowed: false, guard: "hushd_unavailable", message: "daemon down" },
+      async (endpoint, tokenFile) => {
+        const payload = JSON.stringify({
+          tool_name: "Bash",
+          tool_input: { command: "echo hello" },
+        });
+        const result = await runHook(PRE_TOOL, payload, {
+          CLAWDSTRIKE_ENDPOINT: endpoint,
+          CLAWDSTRIKE_TOKEN_FILE: tokenFile,
+        });
+        expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("policy daemon error");
+      },
+    );
+  });
+
+  it("exits 2 when the policy endpoint is unreachable", async () => {
+    const tokenFile = join(tempDir, "agent-local-token");
+    await writeFile(tokenFile, "test-token");
+    const payload = JSON.stringify({
+      tool_name: "Bash",
+      tool_input: { command: "echo hello" },
+    });
+    const result = await runHook(PRE_TOOL, payload, {
+      CLAWDSTRIKE_ENDPOINT: "http://127.0.0.1:1",
+      CLAWDSTRIKE_TOKEN_FILE: tokenFile,
+    });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("unreachable");
   });
 });
 
